@@ -1,4 +1,6 @@
 import os
+import random
+import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Header
 
@@ -7,6 +9,7 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/ledger")
+MAX_ATTEMPTS = 3
 
 pool = ConnectionPool(DB_URL, min_size=2, max_size=10, open=False)
 
@@ -103,23 +106,30 @@ def transfer(body: TransferIn, idempotency_key: str | None = Header(default=None
     assert sum(amount for _, amount in lines) == 0, "Unbalanced transaction"
 
     balances = {}
-    try:
-        with pool.connection() as conn:
-            tx_id = conn.execute(
-                "INSERT INTO transactions (description, idempotency_key) VALUES (%s, %s) RETURNING id",
-                (body.description, idempotency_key),
-            ).fetchone()[0]
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            with pool.connection() as conn:
+                tx_id = conn.execute(
+                    "INSERT INTO transactions (description, idempotency_key) VALUES (%s, %s) RETURNING id",
+                    (body.description, idempotency_key),
+                ).fetchone()[0]
+                balances = post_lines(conn, tx_id, lines)
+            break
 
-            balances = post_lines(conn, tx_id, lines)
+        except psycopg.errors.DeadlockDetected:
+            print(f"Deadlock detected (attempt {attempt + 1}/{MAX_ATTEMPTS})")
+            if attempt == MAX_ATTEMPTS - 1:
+                raise HTTPException(503, "Too busy right now, please retry", headers={"Retry-After": "1"},)
+            time.sleep(0.05 * 2 ** attempt + random.uniform(0, 0.05))
 
-    except psycopg.errors.UniqueViolation as e:
-        if e.diag.constraint_name == "transactions_idempotency_key_key":
-            return replay(idempotency_key, body)
-        raise
-    except psycopg.errors.CheckViolation as e:
-        if e.diag.constraint_name == "no_overdraft":
-            raise HTTPException(409, "Insufficient funds")
-        raise
+        except psycopg.errors.UniqueViolation as e:
+            if e.diag.constraint_name == "transactions_idempotency_key_key":
+                return replay(idempotency_key, body)
+            raise
+        except psycopg.errors.CheckViolation as e:
+            if e.diag.constraint_name == "no_overdraft":
+                raise HTTPException(409, "Insufficient funds")
+            raise
 
     return {
         "transaction_id": tx_id,

@@ -13,6 +13,7 @@ Built with **FastAPI** and **PostgreSQL** as a learning project in fintech backe
 - Makes retries safe with idempotency keys, so a repeated request never pays twice
 - Reverses a payment by recording the opposite payment, never by editing or deleting history
 - Blocks any `UPDATE`, `DELETE` or `TRUNCATE` on the ledger tables at the database level
+- Retries a transfer automatically if PostgreSQL cancels it because of a deadlock, and returns a `503` with a `Retry-After` header if it still can't go through
  
 ## Design decisions
  
@@ -27,7 +28,8 @@ Built with **FastAPI** and **PostgreSQL** as a learning project in fintech backe
 | Reversal = the original lines with every sign flipped | Works for any payment, and `UNIQUE` on `reverses_transaction_id` means a payment can be reversed only once. |
 | Append-only triggers on `entries` and `transactions` | History stays trustworthy even against bugs and manual mistakes. |
 | Own migration runner with a `schema_migrations` table | Each numbered SQL file is applied once, in order, so the database structure is reproducible. |
- 
+| Retry on deadlock (up to 3 attempts, growing wait with a little randomness) | Ordered locking prevents deadlocks, but PostgreSQL can still cancel a transfer in rare cases. A cancelled attempt rolls back completely, so retrying can't pay twice. If every attempt fails, the API returns `503` with `Retry-After`. |
+
 ## Data model
  
 ```mermaid
@@ -173,6 +175,4 @@ requirements.txt     Python dependencies
  
 - **The append-only triggers can be dropped** by anyone with full control of the database. In production, the app would connect with a database role that only has `INSERT` and `SELECT` on the ledger tables.
 - No authentication yet, so any caller can move money between any accounts.
-- Retrying a transfer that PostgreSQL cancels because of a deadlock is planned. Ordered locking prevents the deadlocks this code can cause itself, but a retry would be a second safety net.
 - Planned: an automated pytest suite, a single-command Docker setup for the API and database together, and CI.
- 
