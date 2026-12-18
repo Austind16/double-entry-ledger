@@ -1,45 +1,15 @@
-import os
+from .config import MAX_ATTEMPTS
+from .db import pool
+
 import random
 import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query, Header, Request
-
-import logging
-import uuid
-from contextvars import ContextVar
-
+from fastapi import FastAPI, HTTPException, Query, Header
 
 import psycopg
-from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
-
-DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/ledger")
-MAX_ATTEMPTS = 3
-
-
-request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
-
-
-class RequestIdFilter(logging.Filter):
-    def filter(self, record):
-        record.request_id = request_id_var.get()
-        return True
-
-
-logger = logging.getLogger("ledger")
-logger.setLevel(logging.INFO)
-if not logger.handlers:
-    handler = logging.StreamHandler()
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s [%(request_id)s] %(message)s")
-    )
-    handler.addFilter(RequestIdFilter())
-    logger.addHandler(handler)
-    logger.propagate = False
-
-
-pool = ConnectionPool(DB_URL, min_size=2, max_size=10, open=False)
+from .log import add_request_id, logger
 
 
 @asynccontextmanager
@@ -50,23 +20,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Ledger", lifespan=lifespan)
 
-@app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    request_id = uuid.uuid4().hex[:8]
-    token = request_id_var.set(request_id)
-    start = time.perf_counter()
-    try:
-        response = await call_next(request)
-        ms = (time.perf_counter() - start) * 1000
-        logger.info(
-            "%s %s -> %s in %.0f ms",
-            request.method, request.url.path, response.status_code, ms,
-        )
-        response.headers["X-Request-ID"] = request_id
-        return response
-    finally:
-        request_id_var.reset(token)
-
+app.middleware("http")(add_request_id)
 
 class AccountIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
