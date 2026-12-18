@@ -4,12 +4,15 @@ import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Header
 
+
 import psycopg
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/ledger")
 MAX_ATTEMPTS = 3
+
 
 pool = ConnectionPool(DB_URL, min_size=2, max_size=10, open=False)
 
@@ -43,11 +46,9 @@ def replay(key: str, body: TransferIn) -> dict:
             "WHERE t.idempotency_key = %s",
             (key,),
         ).fetchall()
-
     tx_id = rows[0][0]
     sent = next(r for r in rows if r[2] < 0)
     received = next(r for r in rows if r[2] > 0)
-
     same = (
             sent[1] == body.from_account_id
             and received[1] == body.to_account_id
@@ -76,7 +77,6 @@ def post_lines(conn, tx_id: int, lines: list[tuple[int, int]]) -> dict[int, int]
         if row is None:
             raise HTTPException(404, f"Account {account_id} not found")
         balances[account_id] = row[0]
-
         conn.execute(
             "INSERT INTO entries (transaction_id, account_id, amount, balance_after) "
             "VALUES (%s, %s, %s, %s)",
@@ -99,12 +99,10 @@ def create_account(body: AccountIn):
 def transfer(body: TransferIn, idempotency_key: str | None = Header(default=None, min_length=1, max_length=100)):
     if body.from_account_id == body.to_account_id:
         raise HTTPException(400, "Cannot send money to the same account")
-
     lines = sorted(
         [(body.from_account_id, -body.amount), (body.to_account_id, body.amount)]
     )
     assert sum(amount for _, amount in lines) == 0, "Unbalanced transaction"
-
     balances = {}
     for attempt in range(MAX_ATTEMPTS):
         try:
@@ -115,7 +113,6 @@ def transfer(body: TransferIn, idempotency_key: str | None = Header(default=None
                 ).fetchone()[0]
                 balances = post_lines(conn, tx_id, lines)
             break
-
         except psycopg.errors.DeadlockDetected:
             print(f"Deadlock detected (attempt {attempt + 1}/{MAX_ATTEMPTS})")
             if attempt == MAX_ATTEMPTS - 1:
@@ -130,7 +127,6 @@ def transfer(body: TransferIn, idempotency_key: str | None = Header(default=None
             if e.diag.constraint_name == "no_overdraft":
                 raise HTTPException(409, "Insufficient funds")
             raise
-
     return {
         "transaction_id": tx_id,
         "amount": body.amount,
@@ -157,7 +153,6 @@ def reverse(transaction_id: int):
                 (transaction_id,),
             ).fetchall()
             lines = sorted((account_id, -amount) for account_id, amount in rows)
-
             tx_id = conn.execute(
                 "INSERT INTO transactions (description, reverses_transaction_id) "
                 "VALUES (%s, %s) RETURNING id",
@@ -172,7 +167,6 @@ def reverse(transaction_id: int):
         if e.diag.constraint_name == "no_overdraft":
             raise HTTPException(409, "Insufficient funds to reverse")
         raise
-
     return {
         "transaction_id": tx_id,
         "reverses_transaction_id": transaction_id,
@@ -233,6 +227,44 @@ def statement(
         "items": items,
         "next_before_id": items[-1]["entry_id"] if len(items) == limit else None,
     }
+
+
+@app.get("/transactions/{transaction_id}")
+def get_transaction(transaction_id: int):
+    with pool.connection() as conn:
+        tx = conn.execute(
+            "SELECT id, description, created_at, reverses_transaction_id "
+            "FROM transactions WHERE id = %s",
+            (transaction_id,),
+        ).fetchone()
+        if tx is None:
+            raise HTTPException(404, "Transaction not found")
+
+        entries = conn.execute(
+            "SELECT id, account_id, amount, balance_after "
+            "FROM entries WHERE transaction_id = %s ORDER BY id",
+            (transaction_id,),
+        ).fetchall()
+
+        reversed_row = conn.execute(
+            "SELECT id FROM transactions WHERE reverses_transaction_id = %s",
+            (transaction_id,),
+        ).fetchone()
+
+        reversed_by = reversed_row[0] if reversed_row else None
+
+    return {
+        "transaction_id": tx[0],
+        "description": tx[1],
+        "created_at": tx[2].isoformat(),
+        "reverses_transaction_id": tx[3],
+        "reversed_by_transaction_id": reversed_by,
+        "entries": [
+            {"entry_id": e[0], "account_id": e[1], "amount": e[2], "balance_after": e[3]}
+            for e in entries
+        ],
+    }
+
 
 @app.get("/admin/reconcile")
 def reconcile():
