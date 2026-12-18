@@ -2,7 +2,11 @@ import os
 import random
 import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query, Header
+from fastapi import FastAPI, HTTPException, Query, Header, Request
+
+import logging
+import uuid
+from contextvars import ContextVar
 
 
 import psycopg
@@ -12,6 +16,27 @@ from pydantic import BaseModel, Field
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/ledger")
 MAX_ATTEMPTS = 3
+
+
+request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
+
+
+class RequestIdFilter(logging.Filter):
+    def filter(self, record):
+        record.request_id = request_id_var.get()
+        return True
+
+
+logger = logging.getLogger("ledger")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s [%(request_id)s] %(message)s")
+    )
+    handler.addFilter(RequestIdFilter())
+    logger.addHandler(handler)
+    logger.propagate = False
 
 
 pool = ConnectionPool(DB_URL, min_size=2, max_size=10, open=False)
@@ -24,6 +49,23 @@ async def lifespan(app: FastAPI):
     pool.close()
 
 app = FastAPI(title="Ledger", lifespan=lifespan)
+
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    request_id = uuid.uuid4().hex[:8]
+    token = request_id_var.set(request_id)
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+        ms = (time.perf_counter() - start) * 1000
+        logger.info(
+            "%s %s -> %s in %.0f ms",
+            request.method, request.url.path, response.status_code, ms,
+        )
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        request_id_var.reset(token)
 
 
 class AccountIn(BaseModel):
@@ -114,8 +156,9 @@ def transfer(body: TransferIn, idempotency_key: str | None = Header(default=None
                 balances = post_lines(conn, tx_id, lines)
             break
         except psycopg.errors.DeadlockDetected:
-            print(f"Deadlock detected (attempt {attempt + 1}/{MAX_ATTEMPTS})")
+            logger.warning("deadlock detected (attempt %s/%s)", attempt + 1, MAX_ATTEMPTS)
             if attempt == MAX_ATTEMPTS - 1:
+                logger.error("giving up after %s attempts", MAX_ATTEMPTS)
                 raise HTTPException(503, "Too busy right now, please retry", headers={"Retry-After": "1"},)
             time.sleep(0.05 * 2 ** attempt + random.uniform(0, 0.05))
 
@@ -127,6 +170,12 @@ def transfer(body: TransferIn, idempotency_key: str | None = Header(default=None
             if e.diag.constraint_name == "no_overdraft":
                 raise HTTPException(409, "Insufficient funds")
             raise
+
+    logger.info(
+        "transfer ok tx=%s from=%s to=%s amount=%s",
+        tx_id, body.from_account_id, body.to_account_id, body.amount,
+    )
+    
     return {
         "transaction_id": tx_id,
         "amount": body.amount,
@@ -167,6 +216,9 @@ def reverse(transaction_id: int):
         if e.diag.constraint_name == "no_overdraft":
             raise HTTPException(409, "Insufficient funds to reverse")
         raise
+
+    logger.info("reversal ok tx=%s reverses=%s", tx_id, transaction_id)
+
     return {
         "transaction_id": tx_id,
         "reverses_transaction_id": transaction_id,
