@@ -4,7 +4,6 @@ from .log import add_request_id
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
-import psycopg
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
