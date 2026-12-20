@@ -11,3 +11,10 @@ from app.main import app
 def client():
     with TestClient(app) as c:
         yield c
+
+@pytest.fixture
+def make_account(client):
+    def _make(name="acct", is_system=False):
+        r = client.post("/accounts", json={"name": name, "is_system": is_system})
+        return r.json()["id"]
+    return _make
