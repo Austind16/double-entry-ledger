@@ -1,6 +1,5 @@
 import os
 
-
 os.environ["DATABASE_URL"] = "postgresql://postgres:postgres@localhost:5433/ledger_test"
 
 from app.db import pool
