@@ -21,5 +21,24 @@ def client():
 def make_account(client):
     def _make(name="acct", is_system=False):
         r = client.post("/accounts", json={"name": name, "is_system": is_system})
+        assert r.status_code == 200, r.text
         return r.json()["id"]
     return _make
+
+@pytest.fixture
+def pay(client):
+    def _pay(sender, receiver, amount=50000, headers=None):
+        return client.post("/transfers", json={
+            "from_account_id": sender,
+            "to_account_id": receiver,
+            "amount": amount,
+        }, headers=headers)
+    return _pay
+
+@pytest.fixture
+def balance_of(client):
+    def _balance(account_id):
+        r = client.get(f"/accounts/{account_id}/balance")
+        assert r.status_code == 200, r.text
+        return r.json()["balance_paise"]
+    return _balance
