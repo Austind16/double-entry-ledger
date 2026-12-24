@@ -1,4 +1,7 @@
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 os.environ["DATABASE_URL"] = "postgresql://postgres:postgres@localhost:5433/ledger_test"
 
@@ -10,7 +13,12 @@ from fastapi.testclient import TestClient
 from app.main import app
 
 @pytest.fixture(scope="session")
-def client():
+def migrated_test_db():
+    root = Path(__file__).resolve().parent.parent
+    subprocess.run([sys.executable, "migrate.py"], cwd=root, check=True)
+
+@pytest.fixture(scope="session")
+def client(migrated_test_db):
     with TestClient(app) as c:
         with pool.connection() as conn:
             db_name = conn.execute("SELECT current_database()").fetchone()[0]
