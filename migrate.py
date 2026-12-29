@@ -1,15 +1,20 @@
-import os
+import sys
 from pathlib import Path
 
 import psycopg
 
-
-DB_URL = os.getenv(
-    "DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/ledger"
-)
+from app.config import DB_URL
 
 
 def main():
+    migrations_dir = Path(__file__).resolve().parent / "migrations"
+    if not migrations_dir.is_dir():
+        print("No migrations folder found")
+        sys.exit(1)
+
+    files = sorted(migrations_dir.glob("*.sql"))
+    newly_applied = []
+
     with psycopg.connect(DB_URL) as conn:
         conn.execute(
             """
@@ -19,13 +24,9 @@ def main():
             );
             """
         )
-        # if no migrations folder found then throw an error using system exit
-        if not (Path(__file__).parent / "migrations").exists():
-            print("No migrations folder found")
-            exit(1)
-        files = sorted((Path(__file__).parent / "migrations").glob("*.sql"))
         rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
         applied = {row[0] for row in rows}
+
         for f in files:
             if f.name in applied:
                 continue
@@ -36,9 +37,12 @@ def main():
                 "INSERT INTO schema_migrations (version) VALUES (%s)", (f.name,)
             )
             conn.commit()
+            newly_applied.append(f.name)
 
-        print("files:", [f.name for f in files])
-        print("applied:", applied)
+    if newly_applied:
+        print("newly applied:", newly_applied)
+    else:
+        print("No new migrations applied")
 
 
 if __name__ == "__main__":
